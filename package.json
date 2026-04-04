@@ -1,0 +1,28 @@
+{
+  "name": "codex-mcp",
+  "version": "1.0.0",
+  "description": "MCP server for OpenAI Codex CLI - enables isolated conversations with GPT models via Codex",
+  "type": "module",
+  "main": "./dist/index.js",
+  "bin": {
+    "codex-mcp": "./dist/index.js"
+  },
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc && chmod +x dist/index.js",
+    "start": "node dist/index.js",
+    "test": "vitest run"
+  },
+  "keywords": ["mcp", "codex", "openai", "claude"],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.26.0",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@types/node": "^25.2.3",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.4"
+  }
+}
