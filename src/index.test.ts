@@ -67,6 +67,18 @@ describe('buildExecArgs', () => {
     expect(args).not.toContain('-m');
   });
 
+  it('includes reasoning_effort via -c flag', () => {
+    const args = buildExecArgs({ message: 'hello', mode: 'readonly', reasoningEffort: 'xhigh' });
+    const cIdx = args.indexOf('-c');
+    expect(cIdx).toBeGreaterThan(-1);
+    expect(args[cIdx + 1]).toBe('model_reasoning_effort="xhigh"');
+  });
+
+  it('omits reasoning_effort when not provided', () => {
+    const args = buildExecArgs({ message: 'hello', mode: 'readonly' });
+    expect(args.filter(a => a.includes('model_reasoning_effort'))).toHaveLength(0);
+  });
+
   it('includes working_dir with -C flag', () => {
     const args = buildExecArgs({ message: 'hello', mode: 'readonly', workingDir: '/some/dir' });
     const cIdx = args.indexOf('-C');
@@ -119,6 +131,18 @@ describe('buildResumeArgs', () => {
     const mIdx = args.indexOf('-m');
     expect(mIdx).toBeGreaterThan(-1);
     expect(args[mIdx + 1]).toBe('o3');
+  });
+
+  it('includes reasoning_effort via -c flag', () => {
+    const args = buildResumeArgs({ sessionId: 'abc-123', message: 'hello', mode: 'readonly', reasoningEffort: 'high' });
+    const cIdx = args.indexOf('-c');
+    expect(cIdx).toBeGreaterThan(-1);
+    expect(args[cIdx + 1]).toBe('model_reasoning_effort="high"');
+  });
+
+  it('omits reasoning_effort when not provided', () => {
+    const args = buildResumeArgs({ sessionId: 'abc-123', message: 'hello', mode: 'readonly' });
+    expect(args.filter(a => a.includes('model_reasoning_effort'))).toHaveLength(0);
   });
 
   it('session_id and message are last two positional args', () => {

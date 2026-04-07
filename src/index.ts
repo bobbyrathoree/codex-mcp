@@ -8,7 +8,7 @@ import * as path from 'path';
 import * as os from 'os';
 
 export const CODEX_BINARY = process.env.CODEX_BINARY || 'codex';
-const DEFAULT_TIMEOUT_MS = 300_000; // 5 minutes
+const DEFAULT_TIMEOUT_MS = 900_000; // 15 minutes
 
 // Types
 interface CodexResponse {
@@ -45,6 +45,7 @@ export function getCodexHome(): string {
 export function buildExecArgs(options: {
   message: string;
   model?: string;
+  reasoningEffort?: string;
   mode: 'readonly' | 'yolo';
   workingDir?: string;
 }): string[] {
@@ -52,6 +53,10 @@ export function buildExecArgs(options: {
 
   if (options.model) {
     args.push('-m', options.model);
+  }
+
+  if (options.reasoningEffort) {
+    args.push('-c', `model_reasoning_effort="${options.reasoningEffort}"`);
   }
 
   if (options.mode === 'readonly') {
@@ -73,12 +78,17 @@ export function buildResumeArgs(options: {
   sessionId: string;
   message: string;
   model?: string;
+  reasoningEffort?: string;
   mode: 'readonly' | 'yolo';
 }): string[] {
   const args = ['exec', 'resume', '--json', '--skip-git-repo-check'];
 
   if (options.model) {
     args.push('-m', options.model);
+  }
+
+  if (options.reasoningEffort) {
+    args.push('-c', `model_reasoning_effort="${options.reasoningEffort}"`);
   }
 
   // resume does NOT accept -s, but DOES accept --full-auto
@@ -194,6 +204,8 @@ async function runCodex(options: {
   message: string;
   sessionId?: string;
   model?: string;
+  reasoningEffort?: string;
+  timeoutMs?: number;
   mode: 'readonly' | 'yolo';
   workingDir?: string;
 }): Promise<CodexResponse> {
@@ -202,16 +214,18 @@ async function runCodex(options: {
         sessionId: options.sessionId,
         message: options.message,
         model: options.model,
+        reasoningEffort: options.reasoningEffort,
         mode: options.mode,
       })
     : buildExecArgs({
         message: options.message,
         model: options.model,
+        reasoningEffort: options.reasoningEffort,
         mode: options.mode,
         workingDir: options.workingDir,
       });
 
-  const { stdout, stderr, code } = await spawnCodex(args);
+  const { stdout, stderr, code } = await spawnCodex(args, options.timeoutMs);
 
   if (code !== 0 && !stdout) {
     throw new Error(stderr || `Codex exited with code ${code}`);
@@ -364,20 +378,39 @@ IMPORTANT SESSION RULES:
 
 MODE GUIDE:
 - "readonly" (default): Codex can read files and run read-only commands, but cannot modify anything. Use for research, code review, and information gathering.
-- "yolo": Codex can read/write files and run commands within working_dir without confirmation. Use ONLY when you need Codex to take action like writing code or running builds.`,
+- "yolo": Codex can read/write files and run commands within working_dir without confirmation. Use ONLY when you need Codex to take action like writing code or running builds.
+
+MODEL GUIDE:
+- Omit model to use the user's configured default.
+- Available models: "gpt-5.4" (flagship), "gpt-5.4-mini" (fast), "gpt-5.3-codex" (best for complex code), "gpt-5.3-codex-spark", "gpt-5.2-codex", "gpt-5.2", "gpt-5.1-codex", "gpt-5.1", "gpt-5-codex", "gpt-5".
+
+REASONING EFFORT:
+- Controls how much thinking the model does. Higher = slower but more thorough.
+- Values: "low", "medium", "high", "xhigh" (extra-high).
+- Omit to use the user's configured default.
+- Use "high" or "xhigh" for complex code tasks, "low" or "medium" for simple questions.
+
+TIMEOUT:
+- Maximum time in seconds to wait for Codex to respond. Default: 900 (15 minutes).
+- Increase for large codebase exploration or complex multi-step tasks.
+- Decrease for simple questions where you want a fast fail.`,
   {
     message: z.string().describe('The message to send to Codex'),
     session_id: z.string().optional().describe('YOUR session_id from a previous call. OMIT to start new conversation. NEVER use IDs from list_sessions.'),
-    model: z.string().optional().describe('Model override. Omit to use the default from ~/.codex/config.toml (e.g. gpt-5.4).'),
+    model: z.string().optional().describe('Model override. Options: "gpt-5.4" (flagship), "gpt-5.4-mini" (fast), "gpt-5.3-codex" (best for complex code), "gpt-5.2-codex", "gpt-5.1-codex", "gpt-5-codex". Omit for user default.'),
+    reasoning_effort: z.enum(['low', 'medium', 'high', 'xhigh']).optional().describe('How much thinking the model should do. "low"/"medium" for simple tasks, "high"/"xhigh" for complex code. Omit for user default.'),
+    timeout_seconds: z.number().optional().describe('Max time in seconds to wait for Codex. Default: 900 (15 min). Increase for large tasks, decrease for simple questions.'),
     mode: z.enum(['readonly', 'yolo']).default('readonly').describe('Tool mode. "readonly" (default): can read files/run commands but not modify. "yolo": full read/write access within working_dir, no confirmation. Use readonly for research, yolo for actions.'),
     working_dir: z.string().optional().describe('Working directory for project context. Only applies to new sessions, ignored on resume.'),
   },
-  async ({ message, session_id, model, mode, working_dir }) => {
+  async ({ message, session_id, model, reasoning_effort, timeout_seconds, mode, working_dir }) => {
     try {
       const result = await runCodex({
         message,
         sessionId: session_id,
         model,
+        reasoningEffort: reasoning_effort,
+        timeoutMs: timeout_seconds ? timeout_seconds * 1000 : undefined,
         mode: mode || 'readonly',
         workingDir: working_dir,
       });
