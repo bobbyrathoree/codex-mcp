@@ -23,7 +23,7 @@
 
 MCP server that wraps the [Codex CLI](https://github.com/openai/codex) for Claude Code, Gemini CLI, or any MCP client. Session management, sandbox modes, configurable reasoning effort, and structured JSONL output parsing.
 
-- **Cross-model conversations** — Ask Claude or Gemini to consult Codex (GPT-5.4) for a second opinion, code review, or implementation
+- **Cross-model conversations** — Ask Claude or Gemini to consult Codex (GPT-5.5) for a second opinion, code review, or implementation
 - **Sandbox modes** — `readonly` for safe research, `yolo` for full write access within the working directory
 - **Session persistence** — Resume multi-turn conversations with the same session ID
 - **Full observability** — Actions (file changes, commands run) are captured alongside the text response
@@ -98,7 +98,7 @@ working_dir       — Working directory for project context (optional)
 ```json
 {
   "session_id": "019d5a34-4da0-7ff2-ae4a-0019a6b1fd30",
-  "model_used": "gpt-5.4",
+  "model_used": "gpt-5.5",
   "response": "The project name is codex-mcp, version 1.0.0.",
   "actions": [
     {
@@ -146,7 +146,8 @@ touch test.txt: Operation not permitted
 
 | Model | Description |
 |-------|-------------|
-| `gpt-5.4` | Flagship frontier model (recommended) |
+| `gpt-5.5` | Flagship frontier model (recommended) |
+| `gpt-5.4` | Previous flagship |
 | `gpt-5.4-mini` | Fast, efficient for responsive tasks |
 | `gpt-5.3-codex` | Best for complex software engineering |
 | `gpt-5.2-codex` | Previous generation coding model |

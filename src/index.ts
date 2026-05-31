@@ -382,7 +382,7 @@ MODE GUIDE:
 
 MODEL GUIDE:
 - Omit model to use the user's configured default.
-- Available models: "gpt-5.4" (flagship), "gpt-5.4-mini" (fast), "gpt-5.3-codex" (best for complex code), "gpt-5.3-codex-spark", "gpt-5.2-codex", "gpt-5.2", "gpt-5.1-codex", "gpt-5.1", "gpt-5-codex", "gpt-5".
+- Available models: "gpt-5.5" (flagship), "gpt-5.4", "gpt-5.4-mini" (fast), "gpt-5.3-codex" (best for complex code), "gpt-5.3-codex-spark", "gpt-5.2-codex", "gpt-5.2", "gpt-5.1-codex", "gpt-5.1", "gpt-5-codex", "gpt-5".
 
 REASONING EFFORT:
 - Controls how much thinking the model does. Higher = slower but more thorough.
@@ -397,7 +397,7 @@ TIMEOUT:
   {
     message: z.string().describe('The message to send to Codex'),
     session_id: z.string().optional().describe('YOUR session_id from a previous call. OMIT to start new conversation. NEVER use IDs from list_sessions.'),
-    model: z.string().optional().describe('Model override. Options: "gpt-5.4" (flagship), "gpt-5.4-mini" (fast), "gpt-5.3-codex" (best for complex code), "gpt-5.2-codex", "gpt-5.1-codex", "gpt-5-codex". Omit for user default.'),
+    model: z.string().optional().describe('Model override. Options: "gpt-5.5" (flagship), "gpt-5.4", "gpt-5.4-mini" (fast), "gpt-5.3-codex" (best for complex code), "gpt-5.2-codex", "gpt-5.1-codex", "gpt-5-codex". Omit for user default.'),
     reasoning_effort: z.enum(['low', 'medium', 'high', 'xhigh']).optional().describe('How much thinking the model should do. "low"/"medium" for simple tasks, "high"/"xhigh" for complex code. Omit for user default.'),
     timeout_seconds: z.number().optional().describe('Max time in seconds to wait for Codex. Default: 900 (15 min). Increase for large tasks, decrease for simple questions.'),
     mode: z.enum(['readonly', 'yolo']).default('readonly').describe('Tool mode. "readonly" (default): can read files/run commands but not modify. "yolo": full read/write access within working_dir, no confirmation. Use readonly for research, yolo for actions.'),
