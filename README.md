@@ -23,10 +23,11 @@
 
 MCP server that wraps the [Codex CLI](https://github.com/openai/codex) for Claude Code, Gemini CLI, or any MCP client. Session management, sandbox modes, configurable reasoning effort, and structured JSONL output parsing.
 
-- **Cross-model conversations** — Ask Claude or Gemini to consult Codex (GPT-5.5) for a second opinion, code review, or implementation
-- **Sandbox modes** — `readonly` for safe research, `yolo` for full write access within the working directory
-- **Session persistence** — Resume multi-turn conversations with the same session ID
-- **Full observability** — Actions (file changes, commands run) are captured alongside the text response
+- **Cross-model conversations** — Ask Claude or Gemini to consult Codex for a second opinion, code review, or implementation
+- **Sandbox modes** — `read-only`, `workspace-write`, or `danger-full-access` (matches Codex CLI's `-s` values)
+- **Session persistence** — Resume multi-turn conversations with the same session id
+- **Auto-resume on truncated turns** — If Codex exits mid-thought, the server resumes once with a continuation nudge before giving up
+- **No auth in the server** — Whatever auth your `codex` CLI uses (ChatGPT login, OpenAI API key, Bedrock, AWS SDK creds) is what this MCP uses
 
 ## Setup
 
@@ -81,17 +82,25 @@ Add to `~/.gemini/settings.json`:
 
 ### `codex_chat`
 
-Send a message to Codex and get a response with full action tracking.
+Send a prompt to Codex and get the final answer. Multi-turn via `session_id`.
 
 ```
-message           — The prompt to send
-session_id        — Resume a previous conversation (optional)
-model             — Model override (optional, defaults to config)
-reasoning_effort  — low | medium | high | xhigh (optional, defaults to config)
-timeout_seconds   — Max wait time in seconds (optional, default: 900)
-mode              — readonly | yolo (default: readonly)
-working_dir       — Working directory for project context (optional)
+message            — The prompt to send
+session_id         — Resume a previous conversation (optional)
+model              — Model id override (optional; defaults to whatever's in ~/.codex/config.toml)
+reasoning_effort   — minimal | low | medium | high | xhigh (optional)
+sandbox            — read-only | workspace-write | danger-full-access (default: read-only)
+working_dir        — Working root for fresh sessions (resumes inherit original cwd)
+skip_git_check     — Allow running outside a git repo (default: true)
+timeout_seconds    — Max wait in seconds (default: 600)
 ```
+
+**Session rules**
+
+- First call: omit `session_id` → fresh session. The response carries the new `session_id` (Codex's thread id).
+- Follow-ups: pass that id back.
+- Use only ids returned by **your own** `codex_chat` calls — not arbitrary ids from `codex_list_sessions`.
+- On a resumed session the sandbox is inherited from the original session and cannot be changed (Codex `exec resume` has no `-s` flag); `danger-full-access` still applies its bypass.
 
 **Example response:**
 
@@ -99,79 +108,69 @@ working_dir       — Working directory for project context (optional)
 {
   "session_id": "019d5a34-4da0-7ff2-ae4a-0019a6b1fd30",
   "model_used": "gpt-5.5",
+  "reasoning_effort": "xhigh",
+  "sandbox": "read-only",
   "response": "The project name is codex-mcp, version 1.0.0.",
-  "actions": [
-    {
-      "type": "command_execution",
-      "command": "cat package.json",
-      "exit_code": 0,
-      "output": "{\"name\": \"codex-mcp\", ...}"
-    }
-  ],
   "usage": {
     "input_tokens": 16975,
     "cached_input_tokens": 3456,
-    "output_tokens": 95
-  }
+    "output_tokens": 95,
+    "reasoning_output_tokens": 1024
+  },
+  "response_length": 42
 }
 ```
 
+If Codex exits before emitting `turn.completed` even after one auto-resume retry, the response includes `incomplete: true` and a warning — the `response` is then a fragment, not a final answer. Resume the `session_id` to continue.
+
 ### `codex_list_sessions`
 
-List all Codex sessions from the session index.
+List recorded Codex sessions from `~/.codex/sessions`, newest first. Optional `working_dir` filter and `limit` (default 20).
 
 ### `codex_get_session`
 
-Get details about a specific session — working directory, model, CLI version.
+Get metadata for a specific session id (cwd, created time, CLI version, model provider).
 
-### `codex_delete_session`
+### `codex_list_models`
 
-Delete a session by ID (removes from index and deletes session file).
+Returns a curated set of known models plus the configured default and default reasoning effort. (Codex has no native `list-models` command — models are config-driven.)
 
 ## Modes
 
-| Mode | Codex CLI Flags | What Codex can do | Use when |
+| Mode | Codex CLI flag | What Codex can do | Use when |
 |------|----------------|-------------------|----------|
-| `readonly` | `-s read-only` | Read files, run read-only commands — cannot modify anything | Research, code review, information gathering |
-| `yolo` | `--full-auto` | Read/write files, run commands within working_dir without confirmation | Writing code, running builds, file generation |
+| `read-only` (default) | `-s read-only` | Read files, run read-only commands — no writes, no network | Research, code review, information gathering |
+| `workspace-write` | `-s workspace-write` | Read/write files inside `working_dir`; still no network by default | Writing code, running builds, file generation |
+| `danger-full-access` | `--dangerously-bypass-approvals-and-sandbox` | No sandbox, approvals skipped | Already-isolated environments only |
 
-In `readonly` mode, write attempts are blocked by the sandbox:
+In `read-only` mode, write attempts are blocked by the sandbox:
 ```
 touch test.txt: Operation not permitted
 ```
 
 ## Models & Reasoning
 
-### Available Models
+### Models
 
-| Model | Description |
-|-------|-------------|
-| `gpt-5.5` | Flagship frontier model (recommended) |
-| `gpt-5.4` | Previous flagship |
-| `gpt-5.4-mini` | Fast, efficient for responsive tasks |
-| `gpt-5.3-codex` | Best for complex software engineering |
-| `gpt-5.2-codex` | Previous generation coding model |
-| `gpt-5.1-codex` | Older generation |
-| `gpt-5-codex` | Original Codex model |
+The Codex CLI is what picks the model — this MCP just forwards `-m` when you set the `model` argument. Omit it to use whatever's in `~/.codex/config.toml`. Common ids: `gpt-5.5`, `gpt-5.4`, `gpt-5-codex`. If you're on the Bedrock path the ids are prefixed (e.g. `openai.gpt-5.5`).
 
-Omit `model` to use whatever is configured in `~/.codex/config.toml`.
+Call `codex_list_models` to see the curated set this server knows about.
 
 ### Reasoning Effort
 
-Controls how much thinking the model does before responding.
+Controls how much thinking the model does before responding. Override per-call with `reasoning_effort`, or set a default in `~/.codex/config.toml`.
 
 | Level | Use when |
 |-------|----------|
-| `low` | Simple questions, quick lookups |
+| `minimal` | Trivial single-step asks |
+| `low` | Quick lookups, simple questions |
 | `medium` | Standard tasks, moderate complexity |
 | `high` | Complex code review, multi-file analysis |
 | `xhigh` | Deep codebase exploration, architectural decisions |
 
-Omit `reasoning_effort` to use the configured default.
-
 ### Timeout
 
-Default: **900 seconds (15 minutes)**. Override with `timeout_seconds` for:
+Default: **600 seconds (10 minutes)**. High reasoning effort on frontier models can be slow, so don't crank this down without reason. Override with `timeout_seconds`:
 - Long-running tasks: `timeout_seconds: 1800` (30 min)
 - Quick questions: `timeout_seconds: 60` (1 min)
 
@@ -181,7 +180,7 @@ Default: **900 seconds (15 minutes)**. Override with `timeout_seconds` for:
 npm test
 ```
 
-36 tests covering JSONL output parsing, argument builders (exec + resume), reasoning effort passthrough, config resolution, and session management.
+17 tests covering JSONL event parsing (including `turn.failed`/`error`), exec/resume argument builders, reasoning-effort passthrough, session-meta resolution, and auto-resume on truncated turns.
 
 ## Architecture
 
@@ -195,14 +194,13 @@ Claude Code / Gemini CLI / MCP Client
    codex exec --json (spawned per request)
         │
         ▼
-   OpenAI API
+   Whatever your codex CLI is authed against
 ```
 
-- **No API keys in the server** — authentication is handled by the Codex CLI
+- **No auth in the server** — credentials live with the Codex CLI; this server just forwards args and parses output
 - **Safe execution** — uses `spawn()` with array args (no shell injection)
-- **JSONL parsing** — clean line-by-line event stream, no regex hacks
-- **Action tracking** — file changes and command executions captured in structured format
-- **Configurable timeout** — per-request or global, prevents hung processes
+- **JSONL parsing** — clean line-by-line event stream; handles `thread.started`, `item.completed` (`agent_message`), `turn.completed`, `turn.failed`, `error`
+- **Configurable timeout** — per-request, prevents hung processes
 
 ### How sessions work
 
@@ -216,7 +214,19 @@ Follow-up (with session_id):
   → resumes with full conversation context
 ```
 
-Sessions are stored by the Codex CLI in `~/.codex/sessions/` and indexed in `~/.codex/session_index.jsonl`.
+Sessions are stored by the Codex CLI in `~/.codex/sessions/YYYY/MM/DD/rollout-<ISO-ts>-<uuid>.jsonl`; the first line is a `session_meta` record carrying id, cwd, timestamp, CLI version, and model provider.
+
+### Environment
+
+MCP servers are spawned by the client without the user's interactive shell exports, so any env vars your `codex` setup relies on (auth tokens, region pins, etc.) need to be set somewhere the MCP client picks up — `~/.codex/.env`, the client's `mcpServers[].env` block, or your launchd plist, depending on how you launch.
+
+If you use the standalone Codex distribution where `~/.local/bin/codex` is a wrapper that exec's into a native binary via `CODEX_NATIVE_BINARY`, this server pins `CODEX_NATIVE_BINARY` to `~/.codex/packages/standalone/current/bin/codex` on startup when it isn't already set, so it resolves cleanly regardless of how the MCP was launched.
+
+Override env vars:
+
+- `CODEX_BINARY` — codex executable to spawn (default `codex` from `PATH`)
+- `CODEX_NATIVE_BINARY` — the real native binary the standalone wrapper exec's into
+- `CODEX_HOME` — session/config root (default `~/.codex`)
 
 ## License
 

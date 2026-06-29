@@ -1,192 +1,282 @@
 #!/usr/bin/env node
+/**
+ * codex-mcp: MCP server for OpenAI Codex CLI
+ *
+ * Wraps `codex exec` to expose it as a stateful tool for Claude Code, Gemini
+ * CLI, or any MCP client. Sibling to kiro-mcp / gemini-mcp, but Codex is much
+ * friendlier to automate than Kiro:
+ *
+ *   - `codex exec --json` emits a clean JSONL event stream. We parse
+ *     `thread.started` (session id), `item.completed`/`agent_message`
+ *     (response text), and `turn.completed` (token usage). No ANSI stripping,
+ *     no SQLite fallback, no truncation heuristics needed.
+ *   - `codex exec resume <UUID>` continues a session by its thread id; memory
+ *     persists across calls. `--last` resumes the most recent.
+ *   - Sessions are persisted at
+ *     ~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<uuid>.jsonl whose first line
+ *     is a `session_meta` record (id, cwd, timestamp) — used by the
+ *     list/get session tools.
+ *
+ * Defaults match Bobby's Bedrock setup: GPT-5.5, xhigh reasoning effort.
+ */
+
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { spawn } from 'child_process';
 import * as fs from 'fs/promises';
+import { realpathSync } from 'fs';
 import * as path from 'path';
 import * as os from 'os';
+import { fileURLToPath } from 'url';
 
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+// The codex binary. The internal OpenAICodex wrapper lives at ~/.local/bin/codex
+// and exec's into the native binary; either works here. Override with CODEX_BINARY.
 export const CODEX_BINARY = process.env.CODEX_BINARY || 'codex';
-const DEFAULT_TIMEOUT_MS = 900_000; // 15 minutes
 
-// Types
-interface CodexResponse {
-  session_id: string;
-  model_used: string;
-  response: string;
-  actions: Action[];
-  usage: Usage | null;
+// The internal OpenAICodex wrapper (~/.local/bin/codex) exec's into the native
+// codex binary, which it locates via the CODEX_NATIVE_BINARY env var (else a
+// fixed libexec path that doesn't exist here). MCP servers are spawned by the
+// client WITHOUT the user's interactive shell exports, so CODEX_NATIVE_BINARY
+// is typically unset at launch — pin it to the stable `current` symlink so the
+// wrapper resolves regardless of how we were started. Honor an explicit value
+// if the client already set one.
+if (!process.env.CODEX_NATIVE_BINARY) {
+  process.env.CODEX_NATIVE_BINARY = path.join(
+    os.homedir(), '.codex', 'packages', 'standalone', 'current', 'bin', 'codex',
+  );
 }
 
-interface Action {
-  type: string;
-  [key: string]: unknown;
-}
+// Defaults mirror ~/.codex/config.toml (Bedrock GPT-5.5 @ xhigh). Codex still
+// reads config.toml itself; we only pass overrides when the caller asks for a
+// non-default, so an unset model/effort falls through to the user's config.
+export const DEFAULT_MODEL = 'openai.gpt-5.5';
+export const DEFAULT_REASONING_EFFORT = 'xhigh';
+const DEFAULT_TIMEOUT_MS = 600_000; // 10 minutes — GPT-5.5 @ xhigh can be slow
 
-interface Usage {
-  input_tokens: number;
-  cached_input_tokens: number;
-  output_tokens: number;
-}
+// Sent on auto-resume when a turn truncates mid-thought (preamble only, no
+// turn.completed). Nudges codex to finish and emit its final answer.
+const RESUME_NUDGE = 'Continue and produce your complete final answer now.';
 
-interface SessionIndexEntry {
-  id: string;
-  thread_name: string;
-  updated_at: string;
-}
+export const REASONING_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh'] as const;
+export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 
-// Codex home directory
+export const SANDBOX_MODES = ['read-only', 'workspace-write', 'danger-full-access'] as const;
+export type SandboxMode = (typeof SANDBOX_MODES)[number];
+
+// Models known to be reachable on Bedrock from this box (us-east-2). Codex has
+// no `list-models` command — models are config-driven — so codex_list_models
+// synthesizes this set plus whatever is in config.toml.
+export const KNOWN_MODELS = [
+  { model_id: 'openai.gpt-5.5', description: 'GPT-5.5 (default) — strongest reasoning, 1M context', region: 'us-east-2' },
+  { model_id: 'openai.gpt-5.4', description: 'GPT-5.4 — prior flagship', region: 'us-east-2' },
+  { model_id: 'openai.gpt-oss-120b', description: 'GPT-OSS 120B — open-weight, available in us-west-2', region: 'us-west-2' },
+  { model_id: 'openai.gpt-oss-20b', description: 'GPT-OSS 20B — open-weight, smaller', region: 'us-west-2' },
+];
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export function getCodexHome(): string {
   return process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
 }
 
-// Build args for `codex exec`
-export function buildExecArgs(options: {
-  message: string;
-  model?: string;
-  reasoningEffort?: string;
-  mode: 'readonly' | 'yolo';
-  workingDir?: string;
-}): string[] {
-  const args = ['exec', '--json', '--skip-git-repo-check'];
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
 
-  if (options.model) {
-    args.push('-m', options.model);
-  }
-
-  if (options.reasoningEffort) {
-    args.push('-c', `model_reasoning_effort="${options.reasoningEffort}"`);
-  }
-
-  if (options.mode === 'readonly') {
-    args.push('-s', 'read-only');
-  } else if (options.mode === 'yolo') {
-    args.push('--full-auto');
-  }
-
-  if (options.workingDir) {
-    args.push('-C', options.workingDir);
-  }
-
-  args.push(options.message);
-  return args;
+interface CodexUsage {
+  input_tokens: number;
+  cached_input_tokens: number;
+  output_tokens: number;
+  reasoning_output_tokens: number;
 }
 
-// Build args for `codex exec resume`
-export function buildResumeArgs(options: {
-  sessionId: string;
-  message: string;
-  model?: string;
-  reasoningEffort?: string;
-  mode: 'readonly' | 'yolo';
-}): string[] {
-  const args = ['exec', 'resume', '--json', '--skip-git-repo-check'];
-
-  if (options.model) {
-    args.push('-m', options.model);
-  }
-
-  if (options.reasoningEffort) {
-    args.push('-c', `model_reasoning_effort="${options.reasoningEffort}"`);
-  }
-
-  // resume does NOT accept -s, but DOES accept --full-auto
-  if (options.mode === 'yolo') {
-    args.push('--full-auto');
-  }
-
-  args.push(options.sessionId, options.message);
-  return args;
+interface CodexResponse {
+  session_id: string | null;
+  response: string;
+  model_used: string;
+  reasoning_effort: string;
+  sandbox: SandboxMode;
+  usage: CodexUsage | null;
+  exit_code: number | null;
+  // True when the turn never reached `turn.completed` even after an auto-resume
+  // retry — `response` is then a fragment/preamble, not a final answer.
+  incomplete: boolean;
 }
 
-// Parse JSONL output from codex exec --json
-export function parseCodexJsonl(stdout: string): {
-  threadId: string;
+interface CodexSession {
+  session_id: string;
+  cwd: string;
+  created_at: string;
+  cli_version: string | null;
+  model_provider: string | null;
+  file: string;
+}
+
+// ---------------------------------------------------------------------------
+// JSONL Event Stream Parsing
+// ---------------------------------------------------------------------------
+//
+// `codex exec --json` prints one JSON object per line. The events we care about:
+//   {"type":"thread.started","thread_id":"<uuid>"}
+//   {"type":"item.completed","item":{"type":"agent_message","text":"..."}}
+//   {"type":"turn.completed","usage":{...}}
+// We tolerate unknown event types and malformed lines (skip them).
+
+export interface ParsedExec {
+  threadId: string | null;
   messages: string[];
-  actions: Action[];
-  usage: Usage | null;
-} {
-  const lines = stdout.split('\n').filter(line => line.trim());
-  let threadId = '';
-  const messages: string[] = [];
-  const actions: Action[] = [];
-  let usage: Usage | null = null;
+  usage: CodexUsage | null;
+  errorText: string | null;
+  // True once a `turn.completed` event is seen. When false, the turn was
+  // truncated (codex exited mid-turn) and the last agent_message is only a
+  // preamble fragment, NOT the final answer.
+  turnCompleted: boolean;
+}
 
-  for (const line of lines) {
-    let event: Record<string, unknown>;
+export function parseExecJsonl(stdout: string): ParsedExec {
+  const result: ParsedExec = {
+    threadId: null,
+    messages: [],
+    usage: null,
+    errorText: null,
+    turnCompleted: false,
+  };
+
+  for (const rawLine of stdout.split('\n')) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    let evt: any;
     try {
-      event = JSON.parse(line);
+      evt = JSON.parse(line);
     } catch {
-      continue; // skip non-JSON lines
+      continue; // not a JSON line (stray output) — skip
     }
 
-    switch (event.type) {
+    switch (evt?.type) {
       case 'thread.started':
-        threadId = event.thread_id as string;
+        if (typeof evt.thread_id === 'string') result.threadId = evt.thread_id;
         break;
       case 'item.completed': {
-        const item = event.item as Record<string, unknown> | undefined;
-        if (!item) break;
-        if (item.type === 'agent_message') {
-          messages.push(item.text as string);
-        } else if (item.type === 'file_change') {
-          actions.push({
-            type: 'file_change',
-            changes: item.changes,
-            status: item.status,
-          });
-        } else if (item.type === 'command_execution') {
-          actions.push({
-            type: 'command_execution',
-            command: item.command,
-            exit_code: item.exit_code,
-            output: item.aggregated_output,
-          });
+        const item = evt.item;
+        if (item?.type === 'agent_message' && typeof item.text === 'string') {
+          result.messages.push(item.text);
         }
         break;
       }
-      case 'turn.completed': {
-        const u = event.usage as Record<string, number> | undefined;
-        if (u) {
-          usage = {
-            input_tokens: u.input_tokens || 0,
-            cached_input_tokens: u.cached_input_tokens || 0,
-            output_tokens: u.output_tokens || 0,
+      case 'turn.completed':
+        result.turnCompleted = true;
+        if (evt.usage && typeof evt.usage === 'object') {
+          result.usage = {
+            input_tokens: evt.usage.input_tokens ?? 0,
+            cached_input_tokens: evt.usage.cached_input_tokens ?? 0,
+            output_tokens: evt.usage.output_tokens ?? 0,
+            reasoning_output_tokens: evt.usage.reasoning_output_tokens ?? 0,
           };
         }
         break;
-      }
+      case 'turn.failed':
+      case 'error':
+        // codex surfaces failures as their own event; capture the message.
+        result.errorText = evt.error?.message || evt.message || JSON.stringify(evt);
+        break;
+      default:
+        break;
     }
   }
 
-  if (!threadId) {
-    throw new Error(`No thread.started event in Codex output: ${stdout.substring(0, 500)}`);
-  }
-
-  return { threadId, messages, actions, usage };
+  return result;
 }
 
-// Low-level: spawn codex CLI and collect output
+// The agent's final answer is the last agent_message in the turn.
+export function lastMessage(parsed: ParsedExec): string {
+  return parsed.messages.length > 0 ? parsed.messages[parsed.messages.length - 1] : '';
+}
+
+// ---------------------------------------------------------------------------
+// Argument Builders
+// ---------------------------------------------------------------------------
+
+export interface ChatOptions {
+  message: string;
+  sessionId?: string;
+  model?: string;
+  reasoningEffort?: string;
+  sandbox: SandboxMode;
+  workingDir?: string;
+  skipGitCheck: boolean;
+}
+
+// Build args for `codex exec [resume <id>] ...`. Resume does NOT accept -s
+// (it inherits the original session's sandbox); a fresh exec does.
+export function buildExecArgs(opts: ChatOptions): string[] {
+  const resuming = !!opts.sessionId;
+  const args: string[] = ['exec'];
+
+  if (resuming) {
+    args.push('resume', opts.sessionId!);
+  }
+
+  args.push('--json');
+
+  if (opts.skipGitCheck) args.push('--skip-git-repo-check');
+
+  // Sandbox: only on a fresh exec. danger-full-access maps to the bypass flag
+  // so approvals are skipped too (the MCP is non-interactive — nothing can
+  // answer an approval prompt).
+  if (opts.sandbox === 'danger-full-access') {
+    args.push('--dangerously-bypass-approvals-and-sandbox');
+  } else if (!resuming) {
+    args.push('-s', opts.sandbox);
+  }
+
+  if (opts.model && opts.model !== 'auto') {
+    args.push('-m', opts.model);
+  }
+
+  if (opts.reasoningEffort) {
+    args.push('-c', `model_reasoning_effort="${opts.reasoningEffort}"`);
+  }
+
+  if (opts.workingDir && !resuming) {
+    // -C sets the working root for a fresh session. Resume restores the
+    // original cwd from the session file, so don't override it there.
+    args.push('-C', opts.workingDir);
+  }
+
+  // Prompt is the trailing positional argument.
+  args.push(opts.message);
+  return args;
+}
+
+// ---------------------------------------------------------------------------
+// Process Spawning
+// ---------------------------------------------------------------------------
+
 function spawnCodex(
   args: string[],
-  timeoutMs: number = DEFAULT_TIMEOUT_MS,
+  options: { cwd?: string; timeoutMs?: number },
 ): Promise<{ stdout: string; stderr: string; code: number | null }> {
   return new Promise((resolve, reject) => {
     const proc = spawn(CODEX_BINARY, args, {
-      stdio: ['pipe', 'pipe', 'pipe'],
+      cwd: options.cwd || process.cwd(),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: process.env,
     });
-
-    // Pipe empty string to stdin and close it to avoid "Reading additional input from stdin..."
-    proc.stdin.end();
 
     let stdout = '';
     let stderr = '';
 
-    proc.stdout.on('data', (data) => { stdout += data.toString(); });
-    proc.stderr.on('data', (data) => { stderr += data.toString(); });
-    proc.on('error', (err) => reject(new Error(`Failed to start codex: ${err.message}`)));
+    proc.stdout.on('data', (d: Buffer) => { stdout += d.toString(); });
+    proc.stderr.on('data', (d: Buffer) => { stderr += d.toString(); });
+    proc.on('error', (err) => reject(new Error(`Failed to start codex (${CODEX_BINARY}): ${err.message}`)));
 
+    const timeoutMs = options.timeoutMs || DEFAULT_TIMEOUT_MS;
     const timer = setTimeout(() => {
       proc.kill('SIGTERM');
       reject(new Error(`Codex timed out after ${timeoutMs}ms`));
@@ -199,220 +289,218 @@ function spawnCodex(
   });
 }
 
-// High-level: run codex and parse the response
-async function runCodex(options: {
+// ---------------------------------------------------------------------------
+// Session Discovery (on-disk rollout files)
+// ---------------------------------------------------------------------------
+
+// First JSONL line of a rollout file is a session_meta record. Parse it cheaply
+// without reading the whole (potentially huge) file.
+export async function readSessionMeta(file: string): Promise<CodexSession | null> {
+  let firstLine = '';
+  try {
+    const fh = await fs.open(file, 'r');
+    try {
+      const buf = Buffer.alloc(8192);
+      const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+      const chunk = buf.toString('utf-8', 0, bytesRead);
+      firstLine = chunk.split('\n')[0] || '';
+    } finally {
+      await fh.close();
+    }
+  } catch {
+    return null;
+  }
+
+  try {
+    const rec = JSON.parse(firstLine);
+    if (rec?.type !== 'session_meta') return null;
+    const p = rec.payload || {};
+    return {
+      session_id: p.id || '',
+      cwd: p.cwd || '',
+      created_at: p.timestamp || rec.timestamp || '',
+      cli_version: p.cli_version || null,
+      model_provider: p.model_provider || null,
+      file,
+    };
+  } catch {
+    return null;
+  }
+}
+
+// Walk ~/.codex/sessions/**/rollout-*.jsonl, newest first.
+async function listSessionFiles(): Promise<string[]> {
+  const root = path.join(getCodexHome(), 'sessions');
+  const files: string[] = [];
+
+  async function walk(dir: string): Promise<void> {
+    let entries: any[];
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        await walk(full);
+      } else if (e.isFile() && e.name.startsWith('rollout-') && e.name.endsWith('.jsonl')) {
+        files.push(full);
+      }
+    }
+  }
+
+  await walk(root);
+  // Filenames embed an ISO timestamp, so lexical sort desc == newest first.
+  files.sort().reverse();
+  return files;
+}
+
+async function findSessionFileById(sessionId: string): Promise<string | null> {
+  if (!UUID_REGEX.test(sessionId)) return null;
+  const files = await listSessionFiles();
+  // Fast path: the uuid is embedded in the filename.
+  const byName = files.find((f) => f.includes(sessionId));
+  if (byName) return byName;
+  // Fallback: scan metas.
+  for (const f of files) {
+    const meta = await readSessionMeta(f);
+    if (meta?.session_id === sessionId) return f;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// High-Level Chat Orchestrator
+// ---------------------------------------------------------------------------
+
+export async function runCodexChat(opts: {
   message: string;
   sessionId?: string;
   model?: string;
   reasoningEffort?: string;
-  timeoutMs?: number;
-  mode: 'readonly' | 'yolo';
+  sandbox: SandboxMode;
   workingDir?: string;
+  skipGitCheck: boolean;
+  timeoutMs?: number;
 }): Promise<CodexResponse> {
-  const args = options.sessionId
-    ? buildResumeArgs({
-        sessionId: options.sessionId,
-        message: options.message,
-        model: options.model,
-        reasoningEffort: options.reasoningEffort,
-        mode: options.mode,
-      })
-    : buildExecArgs({
-        message: options.message,
-        model: options.model,
-        reasoningEffort: options.reasoningEffort,
-        mode: options.mode,
-        workingDir: options.workingDir,
-      });
-
-  const { stdout, stderr, code } = await spawnCodex(args, options.timeoutMs);
-
-  if (code !== 0 && !stdout) {
-    throw new Error(stderr || `Codex exited with code ${code}`);
+  // Resolve cwd: explicit working_dir wins; else if resuming, use the session's
+  // recorded cwd so relative paths and trust levels line up; else process cwd.
+  let cwd = opts.workingDir || process.cwd();
+  if (opts.sessionId && !opts.workingDir) {
+    const file = await findSessionFileById(opts.sessionId);
+    if (file) {
+      const meta = await readSessionMeta(file);
+      if (meta?.cwd) cwd = meta.cwd;
+    }
   }
 
-  const parsed = parseCodexJsonl(stdout);
+  const model = opts.model || DEFAULT_MODEL;
+  const reasoningEffort = opts.reasoningEffort || DEFAULT_REASONING_EFFORT;
+
+  // One codex exec invocation → parsed events + the raw exit info.
+  const runOnce = async (sessionId: string | undefined) => {
+    const args = buildExecArgs({
+      message: sessionId === opts.sessionId ? opts.message : RESUME_NUDGE,
+      sessionId,
+      model: opts.model, // pass through undefined → config default; explicit → override
+      reasoningEffort,
+      sandbox: opts.sandbox,
+      // workingDir only applies to a fresh exec; on resume codex uses the
+      // original cwd and buildExecArgs ignores it.
+      workingDir: opts.workingDir,
+      skipGitCheck: opts.skipGitCheck,
+    });
+    const { stdout, stderr, code } = await spawnCodex(args, { cwd, timeoutMs: opts.timeoutMs });
+    return { parsed: parseExecJsonl(stdout), stderr, code };
+  };
+
+  let { parsed, stderr, code } = await runOnce(opts.sessionId);
+
+  // Truncated turn: codex emitted a preamble agent_message but exited before
+  // `turn.completed`. The thread id IS captured, so resume it once with a nudge
+  // to produce the final answer. This transparently fixes the common
+  // "returns mid-sentence" failure without bothering the caller.
+  if (!parsed.turnCompleted && !parsed.errorText && parsed.threadId) {
+    const retry = await runOnce(parsed.threadId);
+    // Keep the retry only if it got us further (completed, errored, or produced
+    // a new message); otherwise fall back to the original parse.
+    if (retry.parsed.turnCompleted || retry.parsed.errorText || retry.parsed.messages.length > 0) {
+      parsed = { ...retry.parsed, threadId: retry.parsed.threadId || parsed.threadId };
+      stderr = retry.stderr;
+      code = retry.code;
+    }
+  }
+
+  const response = lastMessage(parsed);
+
+  // Hard failure: non-zero exit AND nothing usable parsed out.
+  if (code !== 0 && !response && !parsed.threadId) {
+    const detail = parsed.errorText || stderr.trim() || `codex exited with code ${code}`;
+    throw new Error(detail);
+  }
 
   return {
     session_id: parsed.threadId,
-    model_used: options.model || 'config-default',
-    response: parsed.messages.join('\n\n'),
-    actions: parsed.actions,
+    response,
+    model_used: model,
+    reasoning_effort: reasoningEffort,
+    sandbox: opts.sandbox,
     usage: parsed.usage,
+    exit_code: code,
+    incomplete: !parsed.turnCompleted && !parsed.errorText,
   };
 }
 
-// Read session index from disk
-export async function readSessionIndex(): Promise<SessionIndexEntry[]> {
-  const indexPath = path.join(getCodexHome(), 'session_index.jsonl');
-  let content: string;
-  try {
-    content = await fs.readFile(indexPath, 'utf-8');
-  } catch {
-    return [];
-  }
+// ---------------------------------------------------------------------------
+// MCP Server
+// ---------------------------------------------------------------------------
 
-  const entries: SessionIndexEntry[] = [];
-  for (const line of content.split('\n').filter(l => l.trim())) {
-    try {
-      entries.push(JSON.parse(line) as SessionIndexEntry);
-    } catch {
-      continue;
-    }
-  }
-  return entries;
-}
-
-// Find a session file by UUID under ~/.codex/sessions/
-async function findSessionFile(sessionId: string): Promise<string | null> {
-  const sessionsDir = path.join(getCodexHome(), 'sessions');
-
-  async function searchDir(dir: string): Promise<string | null> {
-    let entries;
-    try {
-      entries = await fs.readdir(dir, { withFileTypes: true });
-    } catch {
-      return null;
-    }
-    for (const entry of entries) {
-      const fullPath = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        const found = await searchDir(fullPath);
-        if (found) return found;
-      } else if (entry.name.endsWith(`-${sessionId}.jsonl`)) {
-        return fullPath;
-      }
-    }
-    return null;
-  }
-
-  return searchDir(sessionsDir);
-}
-
-// Get session detail by reading the session file
-async function getSessionDetail(sessionId: string): Promise<Record<string, unknown> | null> {
-  const index = await readSessionIndex();
-  const entry = index.find(e => e.id === sessionId);
-  if (!entry) return null;
-
-  const filePath = await findSessionFile(sessionId);
-  if (!filePath) return { ...entry };
-
-  try {
-    const content = await fs.readFile(filePath, 'utf-8');
-    const firstLine = content.split('\n')[0];
-    const meta = JSON.parse(firstLine);
-    if (meta.type === 'session_meta' && meta.payload) {
-      return {
-        ...entry,
-        cwd: meta.payload.cwd,
-        model: meta.payload.model,
-        cli_version: meta.payload.cli_version,
-        source: meta.payload.source,
-      };
-    }
-  } catch {
-    // Fall through to basic entry
-  }
-
-  return { ...entry };
-}
-
-// Delete a session by removing from index and deleting the session file
-async function deleteSession(sessionId: string): Promise<string> {
-  const indexPath = path.join(getCodexHome(), 'session_index.jsonl');
-
-  // Remove from index
-  let content: string;
-  try {
-    content = await fs.readFile(indexPath, 'utf-8');
-  } catch {
-    throw new Error(`Session index not found`);
-  }
-
-  const lines = content.split('\n').filter(l => l.trim());
-  const filtered = lines.filter(line => {
-    try {
-      const entry = JSON.parse(line);
-      return entry.id !== sessionId;
-    } catch {
-      return true;
-    }
-  });
-
-  if (filtered.length === lines.length) {
-    throw new Error(`Session not found: ${sessionId}`);
-  }
-
-  // Write filtered index atomically
-  const tmpPath = indexPath + '.tmp';
-  await fs.writeFile(tmpPath, filtered.join('\n') + '\n', 'utf-8');
-  await fs.rename(tmpPath, indexPath);
-
-  // Delete session file
-  const filePath = await findSessionFile(sessionId);
-  if (filePath) {
-    await fs.unlink(filePath);
-  }
-
-  return 'Session deleted';
-}
-
-// Create MCP Server
 const server = new McpServer({
   name: 'codex-mcp',
   version: '1.0.0',
 });
 
-// Tool: codex_chat
+// Tool 1: codex_chat
 server.tool(
   'codex_chat',
-  `Send a message to Codex (OpenAI). Returns response, session_id, and any actions taken.
+  `Send a prompt to OpenAI Codex (GPT-5.x) via \`codex exec\` and get the agent's final answer. Supports multi-turn conversations via session_id.
 
-IMPORTANT SESSION RULES:
-1. First call: OMIT session_id to start a NEW conversation. Save the returned session_id.
-2. Follow-up calls: Use ONLY the session_id YOU received from YOUR first call.
-3. NEVER use session_ids from codex_list_sessions - those may belong to other agents.
-4. If the conversation isn't going well, start fresh by omitting session_id.
-5. Each agent should maintain its own isolated session.
+DEFAULTS: model=${DEFAULT_MODEL}, reasoning_effort=${DEFAULT_REASONING_EFFORT}, sandbox=read-only.
 
-MODE GUIDE:
-- "readonly" (default): Codex can read files and run read-only commands, but cannot modify anything. Use for research, code review, and information gathering.
-- "yolo": Codex can read/write files and run commands within working_dir without confirmation. Use ONLY when you need Codex to take action like writing code or running builds.
+SESSION RULES:
+- First message: omit session_id to start a fresh session. The response includes a session_id (Codex "thread id").
+- Follow-ups: pass that session_id to continue. Codex remembers prior turns.
+- Use ONLY a session_id returned from YOUR previous codex_chat call. Do not reuse ids from codex_list_sessions (those may be other agents' / interactive sessions).
 
-MODEL GUIDE:
-- Omit model to use the user's configured default.
-- Available models: "gpt-5.5" (flagship), "gpt-5.4", "gpt-5.4-mini" (fast), "gpt-5.3-codex" (best for complex code), "gpt-5.3-codex-spark", "gpt-5.2-codex", "gpt-5.2", "gpt-5.1-codex", "gpt-5.1", "gpt-5-codex", "gpt-5".
+SANDBOX (controls what Codex may do with model-generated shell commands):
+- read-only (default): can read files & run read-only commands, no writes, no network.
+- workspace-write: can edit files in the working dir; still no network by default.
+- danger-full-access: no sandbox, approvals skipped (maps to --dangerously-bypass-approvals-and-sandbox). Use only in already-isolated environments.
+NOTE: on a resumed session the sandbox is inherited from the original session and cannot be changed (except danger-full-access, which always applies the bypass).
 
-REASONING EFFORT:
-- Controls how much thinking the model does. Higher = slower but more thorough.
-- Values: "low", "medium", "high", "xhigh" (extra-high).
-- Omit to use the user's configured default.
-- Use "high" or "xhigh" for complex code tasks, "low" or "medium" for simple questions.
-
-TIMEOUT:
-- Maximum time in seconds to wait for Codex to respond. Default: 900 (15 minutes).
-- Increase for large codebase exploration or complex multi-step tasks.
-- Decrease for simple questions where you want a fast fail.`,
+REASONING EFFORT: ${REASONING_EFFORTS.join(', ')}. Higher = deeper reasoning but slower/more tokens. Default xhigh is best for hard problems; drop to low/medium for quick lookups.`,
   {
-    message: z.string().describe('The message to send to Codex'),
-    session_id: z.string().optional().describe('YOUR session_id from a previous call. OMIT to start new conversation. NEVER use IDs from list_sessions.'),
-    model: z.string().optional().describe('Model override. Options: "gpt-5.5" (flagship), "gpt-5.4", "gpt-5.4-mini" (fast), "gpt-5.3-codex" (best for complex code), "gpt-5.2-codex", "gpt-5.1-codex", "gpt-5-codex". Omit for user default.'),
-    reasoning_effort: z.enum(['low', 'medium', 'high', 'xhigh']).optional().describe('How much thinking the model should do. "low"/"medium" for simple tasks, "high"/"xhigh" for complex code. Omit for user default.'),
-    timeout_seconds: z.number().optional().describe('Max time in seconds to wait for Codex. Default: 900 (15 min). Increase for large tasks, decrease for simple questions.'),
-    mode: z.enum(['readonly', 'yolo']).default('readonly').describe('Tool mode. "readonly" (default): can read files/run commands but not modify. "yolo": full read/write access within working_dir, no confirmation. Use readonly for research, yolo for actions.'),
-    working_dir: z.string().optional().describe('Working directory for project context. Only applies to new sessions, ignored on resume.'),
+    message: z.string().describe('The prompt to send to Codex'),
+    session_id: z.string().optional().describe('Session/thread id from a previous codex_chat call to continue the conversation'),
+    model: z.string().optional().describe(`Model id (default: ${DEFAULT_MODEL}). See codex_list_models.`),
+    reasoning_effort: z.enum(REASONING_EFFORTS).optional().describe(`Reasoning effort (default: ${DEFAULT_REASONING_EFFORT})`),
+    sandbox: z.enum(SANDBOX_MODES).default('read-only').describe('Sandbox policy for model-generated commands'),
+    working_dir: z.string().optional().describe('Working root for the session (fresh sessions only; resume uses the original cwd)'),
+    skip_git_check: z.boolean().default(true).describe('Allow running outside a git repo (default true)'),
+    timeout_seconds: z.number().optional().describe('Timeout in seconds (default: 600)'),
   },
-  async ({ message, session_id, model, reasoning_effort, timeout_seconds, mode, working_dir }) => {
+  async ({ message, session_id, model, reasoning_effort, sandbox, working_dir, skip_git_check, timeout_seconds }) => {
     try {
-      const result = await runCodex({
+      const result = await runCodexChat({
         message,
         sessionId: session_id,
         model,
         reasoningEffort: reasoning_effort,
-        timeoutMs: timeout_seconds ? timeout_seconds * 1000 : undefined,
-        mode: mode || 'readonly',
+        sandbox,
         workingDir: working_dir,
+        skipGitCheck: skip_git_check,
+        timeoutMs: timeout_seconds ? timeout_seconds * 1000 : undefined,
       });
 
       return {
@@ -421,131 +509,130 @@ TIMEOUT:
           text: JSON.stringify({
             session_id: result.session_id,
             model_used: result.model_used,
+            reasoning_effort: result.reasoning_effort,
+            sandbox: result.sandbox,
             response: result.response,
-            actions: result.actions.length > 0 ? result.actions : undefined,
             usage: result.usage,
+            response_length: result.response.length,
+            ...(result.incomplete ? {
+              incomplete: true,
+              warning: 'Codex did not finish this turn (no turn.completed) even after an auto-resume. The response above is a partial/preamble fragment, not a final answer. Resume this session_id to continue.',
+            } : {}),
           }, null, 2),
         }],
       };
     } catch (error) {
       return {
-        content: [{
-          type: 'text' as const,
-          text: `Error: ${(error as Error).message}`,
-        }],
+        content: [{ type: 'text' as const, text: `Error: ${error instanceof Error ? error.message : String(error)}` }],
         isError: true,
       };
     }
   },
 );
 
-// Tool: codex_list_sessions
+// Tool 2: codex_list_sessions
 server.tool(
   'codex_list_sessions',
-  `List available Codex sessions from the session index.
-
-WARNING: These sessions may belong to OTHER agents. Do NOT use these session_ids
-to resume conversations - only use the session_id returned from YOUR OWN codex_chat calls.
-This tool is for inspection/debugging only.`,
+  `List recorded Codex sessions (from ~/.codex/sessions), newest first.
+WARNING: these ids are for inspection. For multi-turn chat use the session_id returned by YOUR codex_chat calls, not arbitrary ids from here.`,
   {
-    working_dir: z.string().optional().describe('Not used for filtering, included for API symmetry'),
+    working_dir: z.string().optional().describe('If set, only return sessions whose recorded cwd matches this path'),
+    limit: z.number().default(20).describe('Max sessions to return (default 20)'),
   },
-  async () => {
+  async ({ working_dir, limit }) => {
     try {
-      const sessions = await readSessionIndex();
-      return {
-        content: [{
-          type: 'text' as const,
-          text: JSON.stringify(sessions, null, 2),
-        }],
-      };
+      const files = await listSessionFiles();
+      const sessions: CodexSession[] = [];
+      for (const f of files) {
+        if (sessions.length >= limit) break;
+        const meta = await readSessionMeta(f);
+        if (!meta || !meta.session_id) continue;
+        if (working_dir && meta.cwd !== working_dir) continue;
+        sessions.push(meta);
+      }
+      return { content: [{ type: 'text' as const, text: JSON.stringify(sessions, null, 2) }] };
     } catch (error) {
       return {
-        content: [{
-          type: 'text' as const,
-          text: `Error: ${(error as Error).message}`,
-        }],
+        content: [{ type: 'text' as const, text: `Error: ${error instanceof Error ? error.message : String(error)}` }],
         isError: true,
       };
     }
   },
 );
 
-// Tool: codex_get_session
+// Tool 3: codex_get_session
 server.tool(
   'codex_get_session',
-  `Get details about a specific Codex session. For inspection only.
-Do NOT use retrieved session_ids to resume - only use YOUR OWN session_id from codex_chat.`,
+  'Get metadata for a specific Codex session by id (cwd, created time, cli version).',
   {
-    session_id: z.string().describe('Session ID (UUID)'),
-    working_dir: z.string().optional().describe('Not used, included for API symmetry'),
+    session_id: z.string().describe('The session/thread UUID to look up'),
   },
   async ({ session_id }) => {
     try {
-      const detail = await getSessionDetail(session_id);
-      if (!detail) {
+      const file = await findSessionFileById(session_id);
+      if (!file) {
         return {
-          content: [{
-            type: 'text' as const,
-            text: `Session not found: ${session_id}`,
-          }],
+          content: [{ type: 'text' as const, text: `Session not found: ${session_id}` }],
           isError: true,
         };
       }
-      return {
-        content: [{
-          type: 'text' as const,
-          text: JSON.stringify(detail, null, 2),
-        }],
-      };
+      const meta = await readSessionMeta(file);
+      return { content: [{ type: 'text' as const, text: JSON.stringify(meta, null, 2) }] };
     } catch (error) {
       return {
-        content: [{
-          type: 'text' as const,
-          text: `Error: ${(error as Error).message}`,
-        }],
+        content: [{ type: 'text' as const, text: `Error: ${error instanceof Error ? error.message : String(error)}` }],
         isError: true,
       };
     }
   },
 );
 
-// Tool: codex_delete_session
+// Tool 4: codex_list_models
 server.tool(
-  'codex_delete_session',
-  'Delete a Codex session by ID. Removes from session index and deletes the session file.',
-  {
-    session_id: z.string().describe('Session ID (UUID) to delete'),
-  },
-  async ({ session_id }) => {
-    try {
-      const result = await deleteSession(session_id);
-      return {
-        content: [{
-          type: 'text' as const,
-          text: result,
-        }],
-      };
-    } catch (error) {
-      return {
-        content: [{
-          type: 'text' as const,
-          text: `Error: ${(error as Error).message}`,
-        }],
-        isError: true,
-      };
-    }
+  'codex_list_models',
+  'List Codex models known to be reachable on this box (Bedrock). Codex has no native list-models command; this is the curated set plus the configured default.',
+  {},
+  async () => {
+    const models = KNOWN_MODELS.map((m) => ({ ...m, is_default: m.model_id === DEFAULT_MODEL }));
+    return {
+      content: [{
+        type: 'text' as const,
+        text: JSON.stringify({ models, default_model: DEFAULT_MODEL, default_reasoning_effort: DEFAULT_REASONING_EFFORT }, null, 2),
+      }],
+    };
   },
 );
 
-// Start the server
+// ---------------------------------------------------------------------------
+// Entry Point
+// ---------------------------------------------------------------------------
+
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error('Codex MCP server started');
 }
 
-main().catch((error) => {
-  console.error('Fatal error:', error);
-  process.exit(1);
-});
+// Only auto-start when run as the entry point (so tests can import freely).
+// A plain `import.meta.url === file://${argv[1]}` comparison breaks when the
+// path is reached through a symlink (here /home/bobrt → /workplace/bobrt):
+// import.meta.url is the realpath while argv[1] is the symlinked path, so they
+// never match and the server silently never starts. Compare resolved realpaths.
+function isInvokedDirectly(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    const metaPath = fileURLToPath(import.meta.url);
+    return realpathSync(metaPath) === realpathSync(entry);
+  } catch {
+    // Fallback to the naive comparison if realpath fails (e.g. file removed).
+    return import.meta.url === `file://${entry}`;
+  }
+}
+
+if (isInvokedDirectly()) {
+  main().catch((error) => {
+    console.error('Fatal error:', error);
+    process.exit(1);
+  });
+}

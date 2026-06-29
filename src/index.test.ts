@@ -1,316 +1,208 @@
-import { describe, it, expect, vi } from 'vitest';
-import { parseCodexJsonl, buildExecArgs, buildResumeArgs, getCodexHome, CODEX_BINARY } from './index.js';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import * as fs from 'fs/promises';
+import * as os from 'os';
+import * as path from 'path';
+import {
+  parseExecJsonl,
+  lastMessage,
+  buildExecArgs,
+  readSessionMeta,
+  DEFAULT_MODEL,
+} from './index.js';
 
-describe('constants', () => {
-  it('CODEX_BINARY defaults to codex', () => {
-    expect(CODEX_BINARY).toBe('codex');
+// ---------------------------------------------------------------------------
+// parseExecJsonl — real JSONL captured from `codex exec --json` POCs
+// ---------------------------------------------------------------------------
+
+const REAL_JSONL = [
+  '{"type":"thread.started","thread_id":"019eeb96-12b6-7c31-a020-88106f079b6d"}',
+  '{"type":"turn.started"}',
+  '{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"banana"}}',
+  '{"type":"turn.completed","usage":{"input_tokens":27117,"cached_input_tokens":0,"output_tokens":39,"reasoning_output_tokens":32}}',
+].join('\n');
+
+describe('parseExecJsonl', () => {
+  it('extracts thread id, message, and usage from real event stream', () => {
+    const p = parseExecJsonl(REAL_JSONL);
+    expect(p.threadId).toBe('019eeb96-12b6-7c31-a020-88106f079b6d');
+    expect(p.messages).toEqual(['banana']);
+    expect(p.usage).toEqual({
+      input_tokens: 27117,
+      cached_input_tokens: 0,
+      output_tokens: 39,
+      reasoning_output_tokens: 32,
+    });
+    expect(p.errorText).toBeNull();
+  });
+
+  it('tolerates blank lines and non-JSON garbage', () => {
+    const noisy = [
+      '',
+      'warning: Codex could not find bubblewrap on PATH.',
+      '{"type":"thread.started","thread_id":"abc"}',
+      '   ',
+      'not json at all',
+      '{"type":"item.completed","item":{"type":"agent_message","text":"hi"}}',
+    ].join('\n');
+    const p = parseExecJsonl(noisy);
+    expect(p.threadId).toBe('abc');
+    expect(p.messages).toEqual(['hi']);
+  });
+
+  it('keeps the last of multiple agent messages', () => {
+    const multi = [
+      '{"type":"item.completed","item":{"type":"agent_message","text":"first"}}',
+      '{"type":"item.completed","item":{"type":"agent_message","text":"second"}}',
+    ].join('\n');
+    const p = parseExecJsonl(multi);
+    expect(p.messages).toEqual(['first', 'second']);
+    expect(lastMessage(p)).toBe('second');
+  });
+
+  it('ignores non-agent_message items', () => {
+    const p = parseExecJsonl(
+      '{"type":"item.completed","item":{"type":"reasoning","text":"thinking"}}',
+    );
+    expect(p.messages).toEqual([]);
+    expect(lastMessage(p)).toBe('');
+  });
+
+  it('captures failure events', () => {
+    const p = parseExecJsonl('{"type":"turn.failed","error":{"message":"model unavailable"}}');
+    expect(p.errorText).toBe('model unavailable');
+  });
+
+  it('marks turnCompleted true only when turn.completed fired', () => {
+    expect(parseExecJsonl(REAL_JSONL).turnCompleted).toBe(true);
+  });
+
+  it('marks turnCompleted false for a truncated turn (preamble only, no turn.completed)', () => {
+    // The real-world failure: codex emits a preamble agent_message then exits
+    // before producing the answer + turn.completed (usage stays null).
+    const truncated = [
+      '{"type":"thread.started","thread_id":"019efcc5-755e-7900-bc02-7a25fb61105d"}',
+      '{"type":"turn.started"}',
+      '{"type":"item.completed","item":{"type":"agent_message","text":"I\'m checking whether that affects the long-run agents..."}}',
+    ].join('\n');
+    const p = parseExecJsonl(truncated);
+    expect(p.threadId).toBe('019efcc5-755e-7900-bc02-7a25fb61105d');
+    expect(lastMessage(p)).toContain("I'm checking");
+    expect(p.turnCompleted).toBe(false);
+    expect(p.usage).toBeNull();
   });
 });
 
-describe('getCodexHome', () => {
-  it('returns CODEX_HOME env var when set', () => {
-    const original = process.env.CODEX_HOME;
-    process.env.CODEX_HOME = '/custom/codex/home';
-    expect(getCodexHome()).toBe('/custom/codex/home');
-    if (original !== undefined) {
-      process.env.CODEX_HOME = original;
-    } else {
-      delete process.env.CODEX_HOME;
-    }
-  });
-
-  it('falls back to ~/.codex when env var is not set', () => {
-    const original = process.env.CODEX_HOME;
-    delete process.env.CODEX_HOME;
-    const home = getCodexHome();
-    expect(home).toMatch(/\.codex$/);
-    if (original !== undefined) {
-      process.env.CODEX_HOME = original;
-    }
-  });
-});
+// ---------------------------------------------------------------------------
+// buildExecArgs
+// ---------------------------------------------------------------------------
 
 describe('buildExecArgs', () => {
-  it('builds readonly args with -s read-only', () => {
-    const args = buildExecArgs({ message: 'hello', mode: 'readonly' });
+  const base = { message: 'hello', sandbox: 'read-only' as const, skipGitCheck: true };
+
+  it('builds a fresh exec with sandbox, effort, and prompt last', () => {
+    const args = buildExecArgs({ ...base, reasoningEffort: 'xhigh' });
+    expect(args[0]).toBe('exec');
+    expect(args).toContain('--json');
+    expect(args).toContain('--skip-git-repo-check');
     expect(args).toContain('-s');
     expect(args).toContain('read-only');
-    expect(args).not.toContain('--full-auto');
+    expect(args).toContain('-c');
+    expect(args).toContain('model_reasoning_effort="xhigh"');
+    expect(args[args.length - 1]).toBe('hello');
+    expect(args).not.toContain('resume');
   });
 
-  it('builds yolo args with --full-auto', () => {
-    const args = buildExecArgs({ message: 'hello', mode: 'yolo' });
-    expect(args).toContain('--full-auto');
-    expect(args).not.toContain('-s');
-  });
-
-  it('always includes --json and --skip-git-repo-check', () => {
-    const args = buildExecArgs({ message: 'hello', mode: 'readonly' });
-    expect(args).toContain('--json');
-    expect(args).toContain('--skip-git-repo-check');
-  });
-
-  it('starts with exec subcommand', () => {
-    const args = buildExecArgs({ message: 'hello', mode: 'readonly' });
-    expect(args[0]).toBe('exec');
-  });
-
-  it('includes model flag when provided', () => {
-    const args = buildExecArgs({ message: 'hello', mode: 'readonly', model: 'gpt-5.4' });
-    const mIdx = args.indexOf('-m');
-    expect(mIdx).toBeGreaterThan(-1);
-    expect(args[mIdx + 1]).toBe('gpt-5.4');
-  });
-
-  it('omits model flag when not provided', () => {
-    const args = buildExecArgs({ message: 'hello', mode: 'readonly' });
-    expect(args).not.toContain('-m');
-  });
-
-  it('includes reasoning_effort via -c flag', () => {
-    const args = buildExecArgs({ message: 'hello', mode: 'readonly', reasoningEffort: 'xhigh' });
-    const cIdx = args.indexOf('-c');
-    expect(cIdx).toBeGreaterThan(-1);
-    expect(args[cIdx + 1]).toBe('model_reasoning_effort="xhigh"');
-  });
-
-  it('omits reasoning_effort when not provided', () => {
-    const args = buildExecArgs({ message: 'hello', mode: 'readonly' });
-    expect(args.filter(a => a.includes('model_reasoning_effort'))).toHaveLength(0);
-  });
-
-  it('includes working_dir with -C flag', () => {
-    const args = buildExecArgs({ message: 'hello', mode: 'readonly', workingDir: '/some/dir' });
-    const cIdx = args.indexOf('-C');
-    expect(cIdx).toBeGreaterThan(-1);
-    expect(args[cIdx + 1]).toBe('/some/dir');
-  });
-
-  it('omits -C when no working_dir', () => {
-    const args = buildExecArgs({ message: 'hello', mode: 'readonly' });
-    expect(args).not.toContain('-C');
-  });
-
-  it('message is the last argument', () => {
-    const args = buildExecArgs({ message: 'test prompt', mode: 'readonly', model: 'gpt-5.4', workingDir: '/tmp' });
-    expect(args[args.length - 1]).toBe('test prompt');
-  });
-});
-
-describe('buildResumeArgs', () => {
-  it('starts with exec resume subcommand', () => {
-    const args = buildResumeArgs({ sessionId: 'abc-123', message: 'hello', mode: 'readonly' });
-    expect(args[0]).toBe('exec');
-    expect(args[1]).toBe('resume');
-  });
-
-  it('always includes --json and --skip-git-repo-check', () => {
-    const args = buildResumeArgs({ sessionId: 'abc-123', message: 'hello', mode: 'readonly' });
-    expect(args).toContain('--json');
-    expect(args).toContain('--skip-git-repo-check');
-  });
-
-  it('readonly mode does NOT include -s flag', () => {
-    const args = buildResumeArgs({ sessionId: 'abc-123', message: 'hello', mode: 'readonly' });
-    expect(args).not.toContain('-s');
-    expect(args).not.toContain('read-only');
-  });
-
-  it('yolo mode includes --full-auto', () => {
-    const args = buildResumeArgs({ sessionId: 'abc-123', message: 'hello', mode: 'yolo' });
-    expect(args).toContain('--full-auto');
-  });
-
-  it('does NOT include -C flag (resume does not support it)', () => {
-    const args = buildResumeArgs({ sessionId: 'abc-123', message: 'hello', mode: 'readonly' });
-    expect(args).not.toContain('-C');
-  });
-
-  it('includes model flag when provided', () => {
-    const args = buildResumeArgs({ sessionId: 'abc-123', message: 'hello', mode: 'readonly', model: 'o3' });
-    const mIdx = args.indexOf('-m');
-    expect(mIdx).toBeGreaterThan(-1);
-    expect(args[mIdx + 1]).toBe('o3');
-  });
-
-  it('includes reasoning_effort via -c flag', () => {
-    const args = buildResumeArgs({ sessionId: 'abc-123', message: 'hello', mode: 'readonly', reasoningEffort: 'high' });
-    const cIdx = args.indexOf('-c');
-    expect(cIdx).toBeGreaterThan(-1);
-    expect(args[cIdx + 1]).toBe('model_reasoning_effort="high"');
-  });
-
-  it('omits reasoning_effort when not provided', () => {
-    const args = buildResumeArgs({ sessionId: 'abc-123', message: 'hello', mode: 'readonly' });
-    expect(args.filter(a => a.includes('model_reasoning_effort'))).toHaveLength(0);
-  });
-
-  it('session_id and message are last two positional args', () => {
-    const args = buildResumeArgs({ sessionId: 'abc-123', message: 'test prompt', mode: 'yolo', model: 'gpt-5.4' });
-    expect(args[args.length - 2]).toBe('abc-123');
-    expect(args[args.length - 1]).toBe('test prompt');
-  });
-});
-
-describe('parseCodexJsonl', () => {
-  it('parses complete JSONL output', () => {
-    const output = [
-      '{"type":"thread.started","thread_id":"abc-123"}',
-      '{"type":"turn.started"}',
-      '{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"Hello world"}}',
-      '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":50,"output_tokens":20}}',
-    ].join('\n');
-
-    const result = parseCodexJsonl(output);
-    expect(result.threadId).toBe('abc-123');
-    expect(result.messages).toEqual(['Hello world']);
-    expect(result.actions).toEqual([]);
-    expect(result.usage).toEqual({ input_tokens: 100, cached_input_tokens: 50, output_tokens: 20 });
-  });
-
-  it('concatenates multiple agent_message items', () => {
-    const output = [
-      '{"type":"thread.started","thread_id":"abc-123"}',
-      '{"type":"item.completed","item":{"type":"agent_message","text":"First part."}}',
-      '{"type":"item.completed","item":{"type":"agent_message","text":"Second part."}}',
-      '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":20}}',
-    ].join('\n');
-
-    const result = parseCodexJsonl(output);
-    expect(result.messages).toEqual(['First part.', 'Second part.']);
-  });
-
-  it('collects file_change actions', () => {
-    const output = [
-      '{"type":"thread.started","thread_id":"abc-123"}',
-      '{"type":"item.completed","item":{"type":"file_change","changes":[{"path":"/tmp/test.txt","kind":"add"}],"status":"completed"}}',
-      '{"type":"item.completed","item":{"type":"agent_message","text":"Done"}}',
-      '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":10}}',
-    ].join('\n');
-
-    const result = parseCodexJsonl(output);
-    expect(result.actions).toHaveLength(1);
-    expect(result.actions[0].type).toBe('file_change');
-    expect(result.actions[0].changes).toEqual([{ path: '/tmp/test.txt', kind: 'add' }]);
-  });
-
-  it('collects command_execution actions', () => {
-    const output = [
-      '{"type":"thread.started","thread_id":"abc-123"}',
-      '{"type":"item.completed","item":{"type":"command_execution","command":"ls -la","exit_code":0,"aggregated_output":"file1\\nfile2\\n"}}',
-      '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":10}}',
-    ].join('\n');
-
-    const result = parseCodexJsonl(output);
-    expect(result.actions).toHaveLength(1);
-    expect(result.actions[0].type).toBe('command_execution');
-    expect(result.actions[0].command).toBe('ls -la');
-    expect(result.actions[0].exit_code).toBe(0);
-    expect(result.actions[0].output).toBe('file1\nfile2\n');
-  });
-
-  it('handles output with both actions and messages', () => {
-    const output = [
-      '{"type":"thread.started","thread_id":"abc-123"}',
-      '{"type":"item.completed","item":{"type":"agent_message","text":"Creating file..."}}',
-      '{"type":"item.completed","item":{"type":"file_change","changes":[{"path":"test.txt","kind":"add"}],"status":"completed"}}',
-      '{"type":"item.completed","item":{"type":"command_execution","command":"cat test.txt","exit_code":0,"aggregated_output":"hello"}}',
-      '{"type":"item.completed","item":{"type":"agent_message","text":"Done!"}}',
-      '{"type":"turn.completed","usage":{"input_tokens":200,"cached_input_tokens":100,"output_tokens":30}}',
-    ].join('\n');
-
-    const result = parseCodexJsonl(output);
-    expect(result.messages).toEqual(['Creating file...', 'Done!']);
-    expect(result.actions).toHaveLength(2);
-    expect(result.actions[0].type).toBe('file_change');
-    expect(result.actions[1].type).toBe('command_execution');
-  });
-
-  it('handles empty response (thread started but no messages)', () => {
-    const output = [
-      '{"type":"thread.started","thread_id":"abc-123"}',
-      '{"type":"turn.started"}',
-      '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":0}}',
-    ].join('\n');
-
-    const result = parseCodexJsonl(output);
-    expect(result.threadId).toBe('abc-123');
-    expect(result.messages).toEqual([]);
-    expect(result.usage!.output_tokens).toBe(0);
-  });
-
-  it('skips malformed JSON lines gracefully', () => {
-    const output = [
-      '{"type":"thread.started","thread_id":"abc-123"}',
-      'not valid json',
-      'ERROR: some stderr leak',
-      '{"type":"item.completed","item":{"type":"agent_message","text":"Hello"}}',
-      '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":10}}',
-    ].join('\n');
-
-    const result = parseCodexJsonl(output);
-    expect(result.threadId).toBe('abc-123');
-    expect(result.messages).toEqual(['Hello']);
-  });
-
-  it('throws on empty output', () => {
-    expect(() => parseCodexJsonl('')).toThrow('No thread.started event');
-  });
-
-  it('throws on output with no thread.started', () => {
-    const output = '{"type":"item.completed","item":{"type":"agent_message","text":"orphan"}}';
-    expect(() => parseCodexJsonl(output)).toThrow('No thread.started event');
-  });
-
-  it('handles response text containing JSON-like braces', () => {
-    const output = [
-      '{"type":"thread.started","thread_id":"abc-123"}',
-      '{"type":"item.completed","item":{"type":"agent_message","text":"Here is code: const obj = { key: \\"value\\" };"}}',
-      '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":10}}',
-    ].join('\n');
-
-    const result = parseCodexJsonl(output);
-    expect(result.messages[0]).toContain('{ key:');
-  });
-
-  it('handles very long response text', () => {
-    const longText = 'x'.repeat(10000);
-    const output = [
-      '{"type":"thread.started","thread_id":"abc-123"}',
-      `{"type":"item.completed","item":{"type":"agent_message","text":"${longText}"}}`,
-      '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":10}}',
-    ].join('\n');
-
-    const result = parseCodexJsonl(output);
-    expect(result.messages[0].length).toBe(10000);
-  });
-
-  it('handles missing usage in turn.completed', () => {
-    const output = [
-      '{"type":"thread.started","thread_id":"abc-123"}',
-      '{"type":"item.completed","item":{"type":"agent_message","text":"Hello"}}',
-      '{"type":"turn.completed"}',
-    ].join('\n');
-
-    const result = parseCodexJsonl(output);
-    expect(result.usage).toBeNull();
-  });
-
-  it('parses real codex output format', () => {
-    const output = [
-      '{"type":"thread.started","thread_id":"019d5a34-dba7-7880-bd30-c4797d5b2444"}',
-      '{"type":"turn.started"}',
-      '{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"pong"}}',
-      '{"type":"turn.completed","usage":{"input_tokens":16960,"cached_input_tokens":4480,"output_tokens":29}}',
-    ].join('\n');
-
-    const result = parseCodexJsonl(output);
-    expect(result.threadId).toBe('019d5a34-dba7-7880-bd30-c4797d5b2444');
-    expect(result.messages).toEqual(['pong']);
-    expect(result.usage).toEqual({
-      input_tokens: 16960,
-      cached_input_tokens: 4480,
-      output_tokens: 29,
+  it('builds a resume that omits -s and -C but keeps resume <id>', () => {
+    const args = buildExecArgs({
+      ...base,
+      sessionId: '019eeb96-12b6-7c31-a020-88106f079b6d',
+      workingDir: '/tmp/should-be-ignored',
+      reasoningEffort: 'high',
     });
+    expect(args.slice(0, 3)).toEqual(['exec', 'resume', '019eeb96-12b6-7c31-a020-88106f079b6d']);
+    expect(args).not.toContain('-s');
+    expect(args).not.toContain('-C');
+    expect(args[args.length - 1]).toBe('hello');
+  });
+
+  it('maps danger-full-access to the bypass flag (fresh)', () => {
+    const args = buildExecArgs({ ...base, sandbox: 'danger-full-access' });
+    expect(args).toContain('--dangerously-bypass-approvals-and-sandbox');
+    expect(args).not.toContain('-s');
+  });
+
+  it('maps danger-full-access to the bypass flag (resume)', () => {
+    const args = buildExecArgs({ ...base, sessionId: 'abc', sandbox: 'danger-full-access' });
+    expect(args).toContain('--dangerously-bypass-approvals-and-sandbox');
+  });
+
+  it('adds -C for a fresh session with working_dir', () => {
+    const args = buildExecArgs({ ...base, workingDir: '/workplace/foo' });
+    const idx = args.indexOf('-C');
+    expect(idx).toBeGreaterThan(-1);
+    expect(args[idx + 1]).toBe('/workplace/foo');
+  });
+
+  it('passes -m only for an explicit non-auto model', () => {
+    expect(buildExecArgs({ ...base, model: 'openai.gpt-5.4' })).toContain('openai.gpt-5.4');
+    expect(buildExecArgs({ ...base, model: 'auto' })).not.toContain('-m');
+    expect(buildExecArgs({ ...base })).not.toContain('-m');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// readSessionMeta — write a temp rollout file and parse it
+// ---------------------------------------------------------------------------
+
+describe('readSessionMeta', () => {
+  let dir: string;
+  let goodFile: string;
+  let badFile: string;
+
+  beforeAll(async () => {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), 'codex-mcp-test-'));
+    goodFile = path.join(dir, 'rollout-2026-06-21T18-00-00-019eeb96-12b6-7c31-a020-88106f079b6d.jsonl');
+    const meta = {
+      timestamp: '2026-06-21T18:00:01.000Z',
+      type: 'session_meta',
+      payload: {
+        id: '019eeb96-12b6-7c31-a020-88106f079b6d',
+        timestamp: '2026-06-21T18:00:00.000Z',
+        cwd: '/workplace/bobrt/foo',
+        cli_version: '0.136.0',
+        model_provider: 'amazon-bedrock',
+      },
+    };
+    await fs.writeFile(goodFile, JSON.stringify(meta) + '\n{"type":"turn.started"}\n');
+
+    badFile = path.join(dir, 'rollout-2026-06-21T18-05-00-deadbeef.jsonl');
+    await fs.writeFile(badFile, '{"type":"turn.started"}\n');
+  });
+
+  afterAll(async () => {
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  it('parses fields from the session_meta first line', async () => {
+    const meta = await readSessionMeta(goodFile);
+    expect(meta).not.toBeNull();
+    expect(meta!.session_id).toBe('019eeb96-12b6-7c31-a020-88106f079b6d');
+    expect(meta!.cwd).toBe('/workplace/bobrt/foo');
+    expect(meta!.cli_version).toBe('0.136.0');
+    expect(meta!.model_provider).toBe('amazon-bedrock');
+  });
+
+  it('returns null when first line is not session_meta', async () => {
+    expect(await readSessionMeta(badFile)).toBeNull();
+  });
+
+  it('returns null for a missing file', async () => {
+    expect(await readSessionMeta(path.join(dir, 'nope.jsonl'))).toBeNull();
+  });
+});
+
+describe('defaults', () => {
+  it('defaults to GPT-5.5', () => {
+    expect(DEFAULT_MODEL).toBe('openai.gpt-5.5');
   });
 });
