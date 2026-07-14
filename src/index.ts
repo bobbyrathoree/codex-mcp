@@ -38,6 +38,14 @@ import { fileURLToPath } from 'url';
 // and exec's into the native binary; either works here. Override with CODEX_BINARY.
 export const CODEX_BINARY = process.env.CODEX_BINARY || 'codex';
 
+// Optional config profile to layer over ~/.codex/config.toml via `codex -p <name>`.
+// Useful when the caller wants a non-default auth/model setup (e.g. Bedrock) for
+// the CLI without changing the desktop app's behavior. Read lazily so tests and
+// callers can mutate the env between invocations. Unset = no profile flag.
+export function getCodexProfile(): string {
+  return process.env.CODEX_PROFILE || '';
+}
+
 // The internal OpenAICodex wrapper (~/.local/bin/codex) exec's into the native
 // codex binary, which it locates via the CODEX_NATIVE_BINARY env var (else a
 // fixed libexec path that doesn't exist here). MCP servers are spawned by the
@@ -216,7 +224,17 @@ export interface ChatOptions {
 // (it inherits the original session's sandbox); a fresh exec does.
 export function buildExecArgs(opts: ChatOptions): string[] {
   const resuming = !!opts.sessionId;
-  const args: string[] = ['exec'];
+  const args: string[] = [];
+
+  // -p <profile> is a global flag and must precede the subcommand. Layers
+  // $CODEX_HOME/<name>.config.toml on top of the base config. Set via the
+  // CODEX_PROFILE env var on the MCP server.
+  const profile = getCodexProfile();
+  if (profile) {
+    args.push('-p', profile);
+  }
+
+  args.push('exec');
 
   if (resuming) {
     args.push('resume', opts.sessionId!);

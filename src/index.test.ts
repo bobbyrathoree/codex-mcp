@@ -148,6 +148,18 @@ describe('buildExecArgs', () => {
     expect(buildExecArgs({ ...base, model: 'auto' })).not.toContain('-m');
     expect(buildExecArgs({ ...base })).not.toContain('-m');
   });
+
+  it('prepends -p <profile> when CODEX_PROFILE is set', () => {
+    const prev = process.env.CODEX_PROFILE;
+    process.env.CODEX_PROFILE = 'bedrock';
+    try {
+      const args = buildExecArgs({ ...base });
+      expect(args.slice(0, 3)).toEqual(['-p', 'bedrock', 'exec']);
+    } finally {
+      if (prev === undefined) delete process.env.CODEX_PROFILE;
+      else process.env.CODEX_PROFILE = prev;
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
