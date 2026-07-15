@@ -7,6 +7,7 @@ import {
   lastMessage,
   buildExecArgs,
   readSessionMeta,
+  parseTopLevelModel,
   DEFAULT_MODEL,
 } from './index.js';
 
@@ -216,5 +217,33 @@ describe('readSessionMeta', () => {
 describe('defaults', () => {
   it('defaults to GPT-5.5', () => {
     expect(DEFAULT_MODEL).toBe('openai.gpt-5.5');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// parseTopLevelModel — read the base default from config.toml text
+// ---------------------------------------------------------------------------
+
+describe('parseTopLevelModel', () => {
+  it('reads a top-level model set before the first section', () => {
+    const toml = 'model = "openai.gpt-5.6-sol"\nmodel_reasoning_effort = "high"\n\n[some.table]\nx = 1\n';
+    expect(parseTopLevelModel(toml)).toBe('openai.gpt-5.6-sol');
+  });
+
+  it('accepts single quotes and trailing inline comments', () => {
+    expect(parseTopLevelModel("model = 'gpt-5.6-luna'  # active\n")).toBe('gpt-5.6-luna');
+  });
+
+  it('ignores a model key that appears only inside a section', () => {
+    const toml = 'personality = "pragmatic"\n\n[model_providers.amazon-bedrock]\nmodel = "should-not-win"\n';
+    expect(parseTopLevelModel(toml)).toBeNull();
+  });
+
+  it('returns null when no model key is present', () => {
+    expect(parseTopLevelModel('approval_policy = "on-request"\n')).toBeNull();
+  });
+
+  it('does not match model_reasoning_effort or other model-prefixed keys', () => {
+    expect(parseTopLevelModel('model_reasoning_effort = "high"\n')).toBeNull();
   });
 });

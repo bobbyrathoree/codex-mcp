@@ -92,6 +92,43 @@ export function getCodexHome(): string {
   return process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
 }
 
+// Extract the top-level `model = "..."` from a config.toml's text. Top-level
+// keys precede the first [section] header, so we stop scanning there — a
+// `model` inside e.g. [some.table] is not the base default. Tolerates single
+// or double quotes and inline `# comments`. Returns null if unset/unreadable.
+export function parseTopLevelModel(toml: string): string | null {
+  for (const rawLine of toml.split('\n')) {
+    const line = rawLine.trim();
+    if (line.startsWith('[')) break; // entered a section — top-level is done
+    const m = line.match(/^model\s*=\s*["']([^"']+)["']/);
+    if (m) return m[1];
+  }
+  return null;
+}
+
+// The model codex will actually use by default: the active profile overlay's
+// `model` wins (that's what `-p <profile>` layers on), else the base config's,
+// else our hardcoded fallback. Reads the same files codex reads.
+export async function readConfiguredModel(): Promise<string> {
+  const home = getCodexHome();
+  const profile = getCodexProfile();
+  const candidates = [
+    profile ? path.join(home, `${profile}.config.toml`) : null,
+    path.join(home, 'config.toml'),
+  ].filter((p): p is string => p !== null);
+
+  for (const file of candidates) {
+    try {
+      const text = await fs.readFile(file, 'utf-8');
+      const model = parseTopLevelModel(text);
+      if (model) return model;
+    } catch {
+      // missing/unreadable — try the next candidate
+    }
+  }
+  return DEFAULT_MODEL;
+}
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -608,14 +645,37 @@ server.tool(
 // Tool 4: codex_list_models
 server.tool(
   'codex_list_models',
-  'List Codex models known to be reachable on this box (Bedrock). Codex has no native list-models command; this is the curated set plus the configured default.',
+  'List Codex models known to be reachable on this box. Codex has no native list-models command, so this is a curated set MERGED with the model actually configured as default in config.toml (or the active -p profile overlay). The configured default is authoritative; the curated entries are just extra known options.',
   {},
   async () => {
-    const models = KNOWN_MODELS.map((m) => ({ ...m, is_default: m.model_id === DEFAULT_MODEL }));
+    // The real default comes from the user's config, not a hardcoded constant —
+    // so a newly-released model set in config.toml shows up here immediately.
+    const configuredModel = await readConfiguredModel();
+
+    const models = KNOWN_MODELS.map((m) => ({
+      ...m,
+      is_default: m.model_id === configuredModel,
+    }));
+
+    // If config points at a model not in the curated list (e.g. a brand-new
+    // release), surface it as a first-class entry rather than hiding it.
+    if (!models.some((m) => m.model_id === configuredModel)) {
+      models.unshift({
+        model_id: configuredModel,
+        description: 'Configured default (from config.toml / active profile)',
+        region: 'unknown',
+        is_default: true,
+      });
+    }
+
     return {
       content: [{
         type: 'text' as const,
-        text: JSON.stringify({ models, default_model: DEFAULT_MODEL, default_reasoning_effort: DEFAULT_REASONING_EFFORT }, null, 2),
+        text: JSON.stringify({
+          models,
+          default_model: configuredModel,
+          default_reasoning_effort: DEFAULT_REASONING_EFFORT,
+        }, null, 2),
       }],
     };
   },
