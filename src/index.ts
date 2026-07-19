@@ -70,7 +70,7 @@ const DEFAULT_TIMEOUT_MS = 600_000; // 10 minutes — GPT-5.5 @ xhigh can be slo
 // turn.completed). Nudges codex to finish and emit its final answer.
 const RESUME_NUDGE = 'Continue and produce your complete final answer now.';
 
-export const REASONING_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh'] as const;
+export const REASONING_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 
 export const SANDBOX_MODES = ['read-only', 'workspace-write', 'danger-full-access'] as const;
@@ -534,7 +534,7 @@ SANDBOX (controls what Codex may do with model-generated shell commands):
 - danger-full-access: no sandbox, approvals skipped (maps to --dangerously-bypass-approvals-and-sandbox). Use only in already-isolated environments.
 NOTE: on a resumed session the sandbox is inherited from the original session and cannot be changed (except danger-full-access, which always applies the bypass).
 
-REASONING EFFORT: ${REASONING_EFFORTS.join(', ')}. Higher = deeper reasoning but slower/more tokens. Default xhigh is best for hard problems; drop to low/medium for quick lookups.`,
+REASONING EFFORT: ${REASONING_EFFORTS.join(', ')}. Higher = deeper reasoning but slower/more tokens. Default xhigh is best for hard problems; use max only for the very hardest; drop to low/medium for quick lookups.`,
   {
     message: z.string().describe('The prompt to send to Codex'),
     session_id: z.string().optional().describe('Session/thread id from a previous codex_chat call to continue the conversation'),
